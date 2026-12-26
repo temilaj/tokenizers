@@ -1,0 +1,46 @@
+{
+  "training_documents": [
+    {
+      "id": "english",
+      "text": "the cat sat\n the cat slept\nthe cat sat\n"
+    },
+    {
+      "id": "python",
+      "text": "def add_one(value):\n    if value < 0:\n        return 0\n    return value + 1\n"
+    },
+    {
+      "id": "math",
+      "text": "If x ≥ 0, then f(x) = √x.\nFor example, f(4) = 2.\n"
+    }
+  ],
+  "round_trip_cases": [
+    {
+      "id": "empty",
+      "text": ""
+    },
+    {
+      "id": "whitespace_only",
+      "text": " \t\n\r\n  "
+    },
+    {
+      "id": "python_layout",
+      "text": "def f():\r\n\treturn 1  \r\n\r\n"
+    },
+    {
+      "id": "unicode_normalization",
+      "text": "café | café | naïve"
+    },
+    {
+      "id": "unseen_multibyte",
+      "text": "A rare symbol: 🧪. An unseen script: 水."
+    },
+    {
+      "id": "unicode_math",
+      "text": "∑ₖ xₖ² ≤ ∞\n"
+    },
+    {
+      "id": "literal_document_markers",
+      "text": "Write <|bos|> and <|eos|> as literal text."
+    }
+  ]
+}
