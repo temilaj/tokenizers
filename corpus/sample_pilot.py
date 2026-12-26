@@ -115,7 +115,7 @@ def choose_split(source, row, digest, seed):
     return "heldout" if bucket < 10 else "train"
 
 
-def collect(source, rows, byte_target, seed, row_limit, seen):
+def collect(source, rows, byte_target, seed, row_limit, seen, english_check=None):
     heldout_target = byte_target // 10
     targets = {"train": byte_target - heldout_target, "heldout": heldout_target}
     selected = {"train": [], "heldout": []}
@@ -135,6 +135,8 @@ def collect(source, rows, byte_target, seed, row_limit, seen):
                 skipped["exact_duplicate"] += 1
             elif totals[split] + len(encoded) > targets[split]:
                 skipped[f"{split}_quota_or_document_too_large"] += 1
+            elif source != "python" and english_check is not None and not english_check(text):
+                skipped["language_check_not_english"] += 1
             else:
                 seen.add(digest)
                 totals[split] += len(encoded)
@@ -162,6 +164,23 @@ def collect(source, rows, byte_target, seed, row_limit, seen):
     }
 
 
+def load_english_check(seed):
+    try:
+        from langdetect import DetectorFactory, LangDetectException, detect
+    except ImportError as error:
+        raise SystemExit("--english-only needs langdetect==1.0.9") from error
+
+    DetectorFactory.seed = seed
+
+    def is_english(text):
+        try:
+            return detect(text[:4000]) == "en"
+        except LangDetectException:
+            return False
+
+    return is_english
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, help="Read one raw <source>.jsonl per source.")
@@ -169,19 +188,21 @@ def main():
     parser.add_argument("--bytes", type=int, default=32 * 1024 * 1024, help="Total byte budget.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--row-limit", type=int, default=5000, help="Maximum inspected rows per source.")
+    parser.add_argument("--english-only", action="store_true", help="Check the language of prose documents.")
     args = parser.parse_args()
     if args.bytes < 100 or args.row_limit < 1:
         parser.error("--bytes must be at least 100 and --row-limit must be positive")
     if args.output.exists():
         parser.error("--output must be a new directory")
 
-    manifest = {"version": 1, "seed": args.seed, "target_bytes": args.bytes,
+    english_check = load_english_check(args.seed) if args.english_only else None
+    manifest = {"version": 1, "language_check": "langdetect==1.0.9" if english_check else None, "seed": args.seed, "target_bytes": args.bytes,
                 "row_limit": args.row_limit, "sources": {}}
     selected = {"train": [], "heldout": []}
     seen = set()
     for name, origin, rows in sources_for_run(args.input_dir, args.seed):
         weight = SOURCES[name][0]
-        docs, report = collect(name, rows, args.bytes * weight // 100, args.seed, args.row_limit, seen)
+        docs, report = collect(name, rows, args.bytes * weight // 100, args.seed, args.row_limit, seen, english_check)
         manifest["sources"][name] = {"origin": origin, "weight_percent": weight, **report}
         for split in selected:
             selected[split].extend(docs[split])
