@@ -1,8 +1,9 @@
 """Byte encoding and pre-tokenization for the from-scratch BPE baseline."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
 from unicodedata import category
 
 
@@ -102,29 +103,69 @@ class BPE:
         if merge_limit < 0:
             raise ValueError("merge_limit must be nonnegative")
 
-        spans = Counter(
+        span_counts = Counter(
             tuple(encode(span))
             for document in documents
             for span in pre_tokenize(document)
         )
+        # Stable span IDs let the index point only to spans containing a pair.
+        spans = list(span_counts)
+        frequencies = list(span_counts.values())
+        pair_counts = Counter()
+        pair_to_spans = defaultdict(set)
+        for span_id, (span, frequency) in enumerate(span_counts.items()):
+            for pair, count in Counter(zip(span, span[1:])).items():
+                pair_counts[pair] += count * frequency
+                pair_to_spans[pair].add(span_id)
+        del span_counts
+
+        # Heap entries use the same frequency and pair-ID tie break as the
+        # reference trainer. Entries for earlier counts are discarded on pop.
+        queue = [(-count, pair) for pair, count in pair_counts.items()]
+        heapify(queue)
         merges = []
         for index in range(merge_limit):
-            pair_counts = Counter()
-            for span, frequency in spans.items():
-                for pair in zip(span, span[1:]):
-                    pair_counts[pair] += frequency
-            if not pair_counts:
+            while queue:
+                neg_count, pair = heappop(queue)
+                if pair_counts[pair] == -neg_count:
+                    break
+            else:
                 break
 
-            # Resolve frequency ties by the lexicographic order of the ID pair.
-            pair, count = min(pair_counts.items(), key=lambda item: (-item[1], item[0]))
-            merge = Merge(pair, BYTE_OFFSET + 256 + index, count)
+            merge = Merge(pair, BYTE_OFFSET + 256 + index, -neg_count)
             merges.append(merge)
+            deltas = Counter()
+            for span_id in tuple(pair_to_spans[pair]):
+                before = spans[span_id]
+                after = _merge_pair(before, merge)
+                spans[span_id] = after
+                old_pairs = Counter(zip(before, before[1:]))
+                new_pairs = Counter(zip(after, after[1:]))
 
-            updated_spans = Counter()
-            for span, frequency in spans.items():
-                updated_spans[_merge_pair(span, merge)] += frequency
-            spans = updated_spans
+                for old in old_pairs.keys() - new_pairs.keys():
+                    pair_to_spans[old].remove(span_id)
+                for new in new_pairs.keys() - old_pairs.keys():
+                    pair_to_spans[new].add(span_id)
+                for old, count in old_pairs.items():
+                    deltas[old] -= count * frequencies[span_id]
+                for new, count in new_pairs.items():
+                    deltas[new] += count * frequencies[span_id]
+
+            for changed, delta in deltas.items():
+                if delta == 0:
+                    continue
+                count = pair_counts[changed] + delta
+                if count:
+                    pair_counts[changed] = count
+                    heappush(queue, (-count, changed))
+                else:
+                    del pair_counts[changed]
+                    del pair_to_spans[changed]
+
+            # Bound the number of stale heap entries on long training runs.
+            if len(queue) > 2 * len(pair_counts) + 1024:
+                queue = [(-count, pair) for pair, count in pair_counts.items()]
+                heapify(queue)
         return cls(merges)
 
     def _encode_span(self, span: str) -> tuple[int, ...]:
