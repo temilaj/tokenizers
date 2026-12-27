@@ -42,8 +42,28 @@ def pre_tokenize(text: str) -> list[str]:
     return spans
 
 
-BOUNDARY_POLICIES = ("baseline", "single-digits", "right-triplets", "code-prefix", "hybrid")
+_POLICY_FEATURES = {
+    "baseline": (),
+    "single-digits": ("digits",),
+    "right-triplets": ("triplets",),
+    "code-prefix": ("prefix",),
+    "case-boundaries": ("case",),
+    "prefix-digits": ("prefix", "digits"),
+    "prefix-case": ("prefix", "case"),
+    "case-digits": ("case", "digits"),
+    "hybrid": ("prefix", "case", "digits"),
+    "code-prefix-after-close": ("prefix", "after-close"),
+    "code-prefix-after-close-triplets": ("prefix", "after-close", "triplets"),
+    "code-prefix-contraction-suffix": ("prefix", "after-close", "contraction-suffix"),
+    "code-prefix-contraction-whole": ("prefix", "after-close", "contraction-whole"),
+    "code-prefix-contraction-whole-newlines": (
+        "prefix", "after-close", "contraction-whole", "newline-runs",
+    ),
+}
+BOUNDARY_POLICIES = tuple(_POLICY_FEATURES)
 ASCII_DIGITS = re.compile(r"[0-9]+")
+APOSTROPHES = ("'", "’")
+CONTRACTION_ENDINGS = ("s", "t", "re", "ve", "m", "ll", "d")
 
 
 def _digit_spans(span: str, width: int) -> Iterator[str]:
@@ -81,18 +101,44 @@ def pre_tokenize_with_policy(text: str, policy: str) -> Iterable[str]:
     """Apply a named set of lossless boundaries on top of the original scanner."""
     if policy not in BOUNDARY_POLICIES:
         raise ValueError(f"Unknown BPE boundary policy: {policy}")
+    features = _POLICY_FEATURES[policy]
+    digit_width = 3 if "triplets" in features else 1 if "digits" in features else 0
     spans = pre_tokenize(text)
     index = 0
     while index < len(spans):
         span = spans[index]
         index += 1
-        if (policy in ("code-prefix", "hybrid") and span in (".", "_", " .", " _")
+        if ("prefix" in features and span in (".", "_", " .", " _")
                 and index < len(spans) and _character_kind(spans[index][0]) == "word"):
             span += spans[index]
             index += 1
-        if policy in ("single-digits", "right-triplets", "hybrid") and ASCII_DIGITS.search(span):
-            yield from _digit_spans(span, 3 if policy == "right-triplets" else 1)
-        elif policy == "hybrid":
+        elif ("after-close" in features and span.endswith((").", "].", "}."))
+                and index < len(spans) and _character_kind(spans[index][0]) == "word"):
+            # Keep the closing punctuation while letting the dot prefix the attribute.
+            yield span[:-1]
+            span = "." + spans[index]
+            index += 1
+        if "contraction-suffix" in features or "contraction-whole" in features:
+            # Require a preceding word and an entire suffix span to avoid matching 're in 'really.
+            while (index + 1 < len(spans) and _character_kind(span[-1]) == "word"
+                   and spans[index] in APOSTROPHES
+                   and spans[index + 1].lower() in CONTRACTION_ENDINGS):
+                suffix = spans[index] + spans[index + 1]
+                if "contraction-suffix" in features:
+                    yield span
+                    span = suffix
+                else:
+                    span += suffix
+                index += 2
+        if "newline-runs" in features and span in ("\r", "\n", "\r\n"):
+            end = index
+            while end < len(spans) and spans[end] in ("\r", "\n", "\r\n"):
+                end += 1
+            span += "".join(spans[index:end])
+            index = end
+        if digit_width and ASCII_DIGITS.search(span):
+            yield from _digit_spans(span, digit_width)
+        elif "case" in features:
             yield from _case_spans(span)
         else:
             yield span
