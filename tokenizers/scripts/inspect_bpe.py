@@ -2,7 +2,10 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
 
 from bpe import BPE, BOS_ID, BYTE_OFFSET, EOS_ID, decode, decode_bytes, encode, encode_bytes, pre_tokenize
 
