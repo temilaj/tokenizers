@@ -2,7 +2,7 @@
 
 import json
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from pathlib import Path
@@ -53,6 +53,66 @@ def _merge_pair(ids: tuple[int, ...], merge: Merge) -> tuple[int, ...]:
     return tuple(result)
 
 
+class _PairIndex:
+    """Maintain a weighted pair heap and the spans affected by token changes."""
+
+    def __init__(self, spans):
+        span_counts = Counter(spans)
+        self.spans = list(span_counts)
+        self.frequencies = list(span_counts.values())
+        self.counts = Counter()
+        self.pair_to_spans = defaultdict(set)
+        for span_id, (span, frequency) in enumerate(span_counts.items()):
+            for pair, count in Counter(zip(span, span[1:])).items():
+                self.counts[pair] += count * frequency
+                self.pair_to_spans[pair].add(span_id)
+        self.queue = [(-count, pair) for pair, count in self.counts.items()]
+        heapify(self.queue)
+
+    def best(self, min_pair_count):
+        while self.queue:
+            negative, pair = heappop(self.queue)
+            if self.counts[pair] == -negative:
+                if -negative >= min_pair_count:
+                    return pair, -negative
+                return None
+        return None
+
+    def replace(self, span_ids, transform, *, on_replace=None):
+        deltas = Counter()
+        # Replacing a span can mutate the index being traversed.
+        for span_id in tuple(span_ids):
+            before = self.spans[span_id]
+            after = transform(before)
+            self.spans[span_id] = after
+            frequency = self.frequencies[span_id]
+            old_pairs = Counter(zip(before, before[1:]))
+            new_pairs = Counter(zip(after, after[1:]))
+            for old in old_pairs.keys() - new_pairs.keys():
+                self.pair_to_spans[old].remove(span_id)
+            for new in new_pairs.keys() - old_pairs.keys():
+                self.pair_to_spans[new].add(span_id)
+            for old, count in old_pairs.items():
+                deltas[old] -= count * frequency
+            for new, count in new_pairs.items():
+                deltas[new] += count * frequency
+            if on_replace is not None:
+                on_replace(span_id, before, after, frequency)
+        for changed, delta in deltas.items():
+            if not delta:
+                continue
+            count = self.counts[changed] + delta
+            if count:
+                self.counts[changed] = count
+                heappush(self.queue, (-count, changed))
+            else:
+                del self.counts[changed]
+                del self.pair_to_spans[changed]
+        if len(self.queue) > 2 * len(self.counts) + 1024:
+            self.queue = [(-count, pair) for pair, count in self.counts.items()]
+            heapify(self.queue)
+
+
 class BPE:
     """A deterministic BPE model trained on pre-tokenized byte spans."""
 
@@ -62,8 +122,6 @@ class BPE:
     def __init__(self, merges: Iterable[Merge] = (), *, boundary_policy: str = "baseline"):
         if boundary_policy not in BOUNDARY_POLICIES:
             raise ValueError(f"Unknown BPE boundary policy: {boundary_policy}")
-        if boundary_policy != "baseline" and self.artifact_format != BPE.artifact_format:
-            raise ValueError("Custom boundary policies are supported only for ordinary BPE.")
         self.boundary_policy = boundary_policy
         self.merges = tuple(merges)
         self.vocab = {byte + BYTE_OFFSET: bytes([byte]) for byte in range(256)}
@@ -96,6 +154,7 @@ class BPE:
         min_pair_count: int,
         initial_merges: Iterable[Merge] = (),
         *, boundary_policy: str = "baseline",
+        on_merge: Callable[[int], None] | None = None,
     ) -> "BPE":
         """Extend an ordered merge table from spans encoded with its existing rules."""
         if merge_limit < 0:
@@ -103,69 +162,18 @@ class BPE:
         if min_pair_count < 1:
             raise ValueError("min_pair_count must be positive")
 
-        span_counts = Counter(spans)
-        # Stable span IDs let the index point only to spans containing a pair.
-        spans = list(span_counts)
-        frequencies = list(span_counts.values())
-        pair_counts = Counter()
-        pair_to_spans = defaultdict(set)
-        for span_id, (span, frequency) in enumerate(span_counts.items()):
-            for pair, count in Counter(zip(span, span[1:])).items():
-                pair_counts[pair] += count * frequency
-                pair_to_spans[pair].add(span_id)
-        del span_counts
-
-        # Heap entries use the same frequency and pair-ID tie break as the
-        # reference trainer. Entries for earlier counts are discarded on pop.
-        queue = [(-count, pair) for pair, count in pair_counts.items()]
-        heapify(queue)
+        index = _PairIndex(spans)
         merges = list(initial_merges)
         for _ in range(merge_limit):
-            while queue:
-                neg_count, pair = heappop(queue)
-                if pair_counts[pair] == -neg_count:
-                    break
-            else:
+            best = index.best(min_pair_count)
+            if best is None:
                 break
-
-            if -neg_count < min_pair_count:
-                break
-
-            merge = Merge(pair, BYTE_OFFSET + 256 + len(merges), -neg_count)
+            pair, count = best
+            merge = Merge(pair, BYTE_OFFSET + 256 + len(merges), count)
             merges.append(merge)
-            deltas = Counter()
-            # Snapshot the affected spans because updating the index mutates this set.
-            for span_id in tuple(pair_to_spans[pair]):
-                before = spans[span_id]
-                after = _merge_pair(before, merge)
-                spans[span_id] = after
-                old_pairs = Counter(zip(before, before[1:]))
-                new_pairs = Counter(zip(after, after[1:]))
-
-                for old in old_pairs.keys() - new_pairs.keys():
-                    pair_to_spans[old].remove(span_id)
-                for new in new_pairs.keys() - old_pairs.keys():
-                    pair_to_spans[new].add(span_id)
-                for old, count in old_pairs.items():
-                    deltas[old] -= count * frequencies[span_id]
-                for new, count in new_pairs.items():
-                    deltas[new] += count * frequencies[span_id]
-
-            for changed, delta in deltas.items():
-                if delta == 0:
-                    continue
-                count = pair_counts[changed] + delta
-                if count:
-                    pair_counts[changed] = count
-                    heappush(queue, (-count, changed))
-                else:
-                    del pair_counts[changed]
-                    del pair_to_spans[changed]
-
-            # Bound the number of stale heap entries on long training runs.
-            if len(queue) > 2 * len(pair_counts) + 1024:
-                queue = [(-count, pair) for pair, count in pair_counts.items()]
-                heapify(queue)
+            index.replace(index.pair_to_spans[pair], lambda span: _merge_pair(span, merge))
+            if on_merge is not None:
+                on_merge(len(merges))
         return cls(merges, boundary_policy=boundary_policy)
 
 
@@ -190,9 +198,7 @@ class BPE:
         """Load an artifact and validate its ID layout and ordered merge table."""
         artifact = json.loads(path.read_text(encoding="utf-8"))
         policy = artifact.get("boundary_policy", "baseline")
-        expected_format = cls.artifact_format
-        if policy != "baseline" and cls.artifact_format == BPE.artifact_format:
-            expected_format = cls.policy_artifact_format
+        expected_format = cls.artifact_format if policy == "baseline" else cls.policy_artifact_format
         if (
             artifact["format"] != expected_format
             or artifact["reserved_ids"] != {"bos": BOS_ID, "eos": EOS_ID}
@@ -281,6 +287,16 @@ class BPE:
             for span in pre_tokenize_with_policy(text, self.boundary_policy)
             for token_id in self._encode_span(span)
         ]
+
+    def encode_with_boundary(self, prefix: str, suffix: str) -> list[int]:
+        """Encode both sides of an explicit cut, preserving the prefix token IDs.
+
+        Use the regular encoding rules inside each side. Callers with cached
+        prefix IDs can append encode(suffix) directly.
+        """
+        ids = self.encode(prefix)
+        ids.extend(self.encode(suffix))
+        return ids
 
     def decode(self, ids: Iterable[int]) -> str:
         """Decode text token IDs as UTF-8. Document markers are excluded."""
