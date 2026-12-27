@@ -1,2 +1,5 @@
 docs/
 /data/pilot-*/
+/data/.pilot-*/
+.DS_Store
+__pycache__

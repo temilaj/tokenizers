@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from pathlib import Path
-from unicodedata import category
+from pretokenizers import BOUNDARY_POLICIES, pre_tokenize, pre_tokenize_with_policy
 
 
 BOS_ID = 0
@@ -29,43 +29,6 @@ def encode(text: str) -> list[int]:
 
 def decode(ids: list[int]) -> str:
     return decode_bytes(ids).decode("utf-8")
-
-
-def _character_kind(char: str) -> str:
-    if char in "\r\n":
-        return "newline"
-    if char.isspace():
-        return "space"
-    letter_class = category(char)[0]
-    if letter_class in {"L", "M"}:
-        return "word"
-    if letter_class == "N":
-        return "number"
-    return "symbol"
-
-
-def pre_tokenize(text: str) -> list[str]:
-    """Split into spans within which baseline BPE may learn merges."""
-    spans = []
-    start = 0
-    while start < len(text):
-        kind = _character_kind(text[start])
-        end = start + 1
-        if kind == "newline":
-            if text[start:end + 1] == "\r\n":
-                end += 1
-        else:
-            if text[start] == " " and end < len(text):
-                following = _character_kind(text[end])
-                # A single existing space can prefix a word, number, or symbol.
-                if following not in {"space", "newline"}:
-                    kind = following
-                    end += 1
-            while end < len(text) and _character_kind(text[end]) == kind:
-                end += 1
-        spans.append(text[start:end])
-        start = end
-    return spans
 
 
 @dataclass(frozen=True)
@@ -94,8 +57,14 @@ class BPE:
     """A deterministic BPE model trained on pre-tokenized byte spans."""
 
     artifact_format = "scratch-byte-bpe-v1"
+    policy_artifact_format = "scratch-byte-bpe-policy-v1"
 
-    def __init__(self, merges: Iterable[Merge] = ()):
+    def __init__(self, merges: Iterable[Merge] = (), *, boundary_policy: str = "baseline"):
+        if boundary_policy not in BOUNDARY_POLICIES:
+            raise ValueError(f"Unknown BPE boundary policy: {boundary_policy}")
+        if boundary_policy != "baseline" and self.artifact_format != BPE.artifact_format:
+            raise ValueError("Custom boundary policies are supported only for ordinary BPE.")
+        self.boundary_policy = boundary_policy
         self.merges = tuple(merges)
         self.vocab = {byte + BYTE_OFFSET: bytes([byte]) for byte in range(256)}
         self._merges_by_pair = {}
@@ -106,14 +75,18 @@ class BPE:
 
     @classmethod
     def train(
-        cls, documents: Iterable[str], merge_limit: int, *, min_pair_count: int = 1
+        cls, documents: Iterable[str], merge_limit: int, *, min_pair_count: int = 1,
+        boundary_policy: str = "baseline",
     ) -> "BPE":
-        """Learn up to merge_limit rules within baseline pre-tokenization spans.
+        """Learn up to merge_limit rules within the selected pre-tokenization spans.
 
         Stop when no adjacent pair meets min_pair_count.
         """
-        spans = (tuple(encode(span)) for doc in documents for span in pre_tokenize(doc))
-        return cls._train_spans(spans, merge_limit, min_pair_count)
+        if boundary_policy not in BOUNDARY_POLICIES:
+            raise ValueError(f"Unknown BPE boundary policy: {boundary_policy}")
+        spans = (tuple(encode(span)) for doc in documents
+                 for span in pre_tokenize_with_policy(doc, boundary_policy))
+        return cls._train_spans(spans, merge_limit, min_pair_count, boundary_policy=boundary_policy)
 
     @classmethod
     def _train_spans(
@@ -122,6 +95,7 @@ class BPE:
         merge_limit: int,
         min_pair_count: int,
         initial_merges: Iterable[Merge] = (),
+        *, boundary_policy: str = "baseline",
     ) -> "BPE":
         """Extend an ordered merge table from spans encoded with its existing rules."""
         if merge_limit < 0:
@@ -192,7 +166,7 @@ class BPE:
             if len(queue) > 2 * len(pair_counts) + 1024:
                 queue = [(-count, pair) for pair, count in pair_counts.items()]
                 heapify(queue)
-        return cls(merges)
+        return cls(merges, boundary_policy=boundary_policy)
 
 
     def save(self, path: Path) -> None:
@@ -204,6 +178,9 @@ class BPE:
             # Row order determines the learned token IDs when loading.
             "merges": [[*rule.pair, rule.count] for rule in self.merges],
         }
+        if self.boundary_policy != "baseline":
+            artifact["format"] = self.policy_artifact_format
+            artifact["boundary_policy"] = self.boundary_policy
         with path.open("x", encoding="utf-8") as stream:
             json.dump(artifact, stream, separators=(",", ":"))
             stream.write("\n")
@@ -212,8 +189,12 @@ class BPE:
     def load(cls, path: Path) -> "BPE":
         """Load an artifact and validate its ID layout and ordered merge table."""
         artifact = json.loads(path.read_text(encoding="utf-8"))
+        policy = artifact.get("boundary_policy", "baseline")
+        expected_format = cls.artifact_format
+        if policy != "baseline" and cls.artifact_format == BPE.artifact_format:
+            expected_format = cls.policy_artifact_format
         if (
-            artifact["format"] != cls.artifact_format
+            artifact["format"] != expected_format
             or artifact["reserved_ids"] != {"bos": BOS_ID, "eos": EOS_ID}
             or artifact["byte_offset"] != BYTE_OFFSET
         ):
@@ -234,7 +215,7 @@ class BPE:
             pair = (left, right)
             seen_pairs.add(pair)
             merges.append(Merge(pair, token_id, count))
-        return cls(merges)
+        return cls(merges, boundary_policy=policy)
 
     def _encode_span(self, span: str) -> tuple[int, ...]:
         """Replay the learned merge ranks within one pre-tokenized span."""
@@ -297,7 +278,7 @@ class BPE:
         """Encode text without inserting document markers."""
         return [
             token_id
-            for span in pre_tokenize(text)
+            for span in pre_tokenize_with_policy(text, self.boundary_policy)
             for token_id in self._encode_span(span)
         ]
 
