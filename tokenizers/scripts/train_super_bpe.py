@@ -10,10 +10,11 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "core"))
 sys.path.insert(0, str(root / "experiments"))
 
-from benchmark_bpe import evaluate, file_hash, read_documents
+from benchmark_bpe import evaluate, file_hash, read_documents, reference_holdout
 from bpe import BPE, BYTE_OFFSET
 from compare_tokenizers import measure_context
 from super_bpe import SuperBPE
+from pretokenizers import BOUNDARY_POLICIES
 
 
 BASE_ENTRIES = BYTE_OFFSET + 256
@@ -27,6 +28,11 @@ def main():
     start = parser.add_mutually_exclusive_group(required=True)
     start.add_argument("--switch-after", type=int, help="Number of ordinary BPE merges before stage two.")
     start.add_argument("--resume", type=Path, help="Existing SuperBPE artifact to extend.")
+    parser.add_argument("--boundary-policy", choices=BOUNDARY_POLICIES,
+                        help="Use this pre-tokenizer in both stages; defaults to baseline.")
+    parser.add_argument("--reference-report", type=Path, help="Reuse the report's held-out sample.")
+    parser.add_argument("--stage-one-bpe", type=Path,
+                        help="Reuse a hash-verified ordinary BPE prefix at --switch-after.")
     parser.add_argument("--checkpoints", type=int, nargs="+", default=[])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
@@ -40,6 +46,9 @@ def main():
         parser.error("--switch-after must be positive and below the learned merge budget.")
 
     checkpoint = SuperBPE.load(args.resume) if args.resume else None
+    if checkpoint and args.boundary_policy and args.boundary_policy != checkpoint.boundary_policy:
+        parser.error("A resumed artifact must keep its boundary policy.")
+    policy = checkpoint.boundary_policy if checkpoint else args.boundary_policy or "baseline"
     prefix_size = BASE_ENTRIES + len(checkpoint.merges) if checkpoint else None
     if prefix_size is not None and prefix_size >= args.vocab_cap:
         parser.error("The cap must exceed the resumed vocabulary size.")
@@ -50,7 +59,28 @@ def main():
     train = args.pilot / "train.jsonl"
     heldout = args.pilot / "heldout.jsonl"
     hashes = {path.name: file_hash(path) for path in (train, heldout)}
-    rows = list(read_documents(heldout))
+    sample_ids = None
+    reference = None
+    if args.reference_report:
+        reference = json.loads(args.reference_report.read_text(encoding="utf-8"))
+        rows, sample_ids = reference_holdout(heldout, hashes, reference)
+    else:
+        rows = list(read_documents(heldout))
+    stage_one = None
+    if args.stage_one_bpe:
+        if args.switch_after is None or reference is None:
+            parser.error("--stage-one-bpe requires --switch-after and --reference-report.")
+        stage_one_hash = file_hash(args.stage_one_bpe)
+        expected_hash = reference.get("model_sha256")
+        if "runs" in reference:
+            expected_hash = reference["runs"].get(policy, {}).get("artifact_sha256")
+        if (stage_one_hash != expected_hash
+                or args.min_pair_count != reference.get("min_pair_count")):
+            raise ValueError("Stage-one BPE artifact or pair floor differs from the reference.")
+        ordinary = BPE.load(args.stage_one_bpe)
+        if ordinary.boundary_policy != policy or len(ordinary.merges) < args.switch_after:
+            raise ValueError("Stage-one BPE must provide the requested policy and merge prefix.")
+        stage_one = SuperBPE(ordinary.merges[:args.switch_after], boundary_policy=policy)
     if not rows or any(not row["text"] for row in rows):
         parser.error("The holdout must contain nonempty documents.")
     python_rows = [row for row in rows if row["source"] == "python"]
@@ -58,19 +88,32 @@ def main():
     def documents():
         return (row["text"] for row in read_documents(train))
 
+    milestones = set(args.checkpoints) | {args.vocab_cap}
+
+    def report_milestone(learned_merges):
+        size = BASE_ENTRIES + learned_merges
+        if size in milestones:
+            print(f"Training reached {size:,} entries; evaluation follows the fit.", flush=True)
+
     started = perf_counter()
-    if checkpoint is None:
+    if stage_one is not None:
+        print(f"Continuing from {args.switch_after:,} verified stage-one merges", flush=True)
+        model = stage_one.extend(documents(), limit, min_pair_count=args.min_pair_count,
+                                 on_merge=report_milestone)
+    elif checkpoint is None:
         model = SuperBPE.train_two_stage(documents, limit, transition=args.switch_after,
-                                        min_pair_count=args.min_pair_count)
+                                        min_pair_count=args.min_pair_count, boundary_policy=policy,
+                                        on_merge=report_milestone)
     else:
-        model = checkpoint.extend(documents(), limit, min_pair_count=args.min_pair_count)
+        model = checkpoint.extend(documents(), limit, min_pair_count=args.min_pair_count,
+                                  on_merge=report_milestone)
     seconds = perf_counter() - started
     size = BASE_ENTRIES + len(model.merges)
     print(f"Reached {size:,} vocabulary entries in {seconds:.2f}s", flush=True)
 
     model.save(args.output)
     restored = SuperBPE.load(args.output)
-    if model.merges != restored.merges:
+    if model.merges != restored.merges or model.boundary_policy != restored.boundary_policy:
         raise ValueError("The merge table changed on reload.")
 
     results = []
@@ -78,7 +121,7 @@ def main():
         merges = restored.merges[:target - BASE_ENTRIES]
         # Prefixes before the initial switch still use ordinary BPE boundaries.
         token_type = BPE if args.switch_after is not None and len(merges) <= args.switch_after else SuperBPE
-        candidate = restored if target == size else token_type(merges)
+        candidate = restored if target == size else token_type(merges, boundary_policy=policy)
         metrics = evaluate(candidate, rows)
         results.append({"vocabulary_entries_including_reserved": target, **metrics,
                         "python_context": measure_context(candidate, python_rows)})
@@ -90,6 +133,7 @@ def main():
         "resumed_artifact_sha256": file_hash(args.resume) if args.resume else None,
         "continued_from_entries": prefix_size,
         "switch_after": args.switch_after,
+        "boundary_policy": policy,
         "min_pair_count": args.min_pair_count,
         "vocabulary_cap": args.vocab_cap,
         "stop_reason": "vocabulary_cap" if size == args.vocab_cap else "no_eligible_pair",
@@ -97,6 +141,10 @@ def main():
         "unreached_checkpoints": sorted({n for n in args.checkpoints if n > size}),
         "checkpoints": results,
     }
+    if sample_ids is not None:
+        report["holdout_sample_ids"] = sample_ids
+    if stage_one is not None:
+        report["stage_one_artifact_sha256"] = stage_one_hash
     with args.report.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
