@@ -3,18 +3,24 @@
 from collections.abc import Iterable, Sequence
 from math import isfinite
 
-from bpe import BYTE_OFFSET, pre_tokenize
+from bpe import BYTE_OFFSET
+from pretokenizers import BOUNDARY_POLICIES, pre_tokenize_with_policy
 
 
 class Unigram:
     """Choose a maximum-score segmentation inside each pre-tokenized span."""
 
     def __init__(
-        self, byte_scores: Sequence[float], pieces: Iterable[tuple[bytes, float]] = ()
+        self, byte_scores: Sequence[float], pieces: Iterable[tuple[bytes, float]] = (),
+        *, boundary_policy: str = "baseline", minimum_tokens: bool = False,
     ):
         if len(byte_scores) != 256:
             raise ValueError("Unigram requires scores for all 256 bytes.")
 
+        if boundary_policy not in BOUNDARY_POLICIES:
+            raise ValueError(f"Unknown Unigram boundary policy: {boundary_policy}")
+        self.boundary_policy = boundary_policy
+        self.minimum_tokens = minimum_tokens
         self.vocab: dict[int, bytes] = {}
         self._lookup: dict[bytes, tuple[int, float]] = {}
         base = ((bytes([byte]), score) for byte, score in enumerate(byte_scores))
@@ -30,13 +36,14 @@ class Unigram:
         self._lengths = sorted({len(piece) for piece in self._lookup})
 
     def _segment(self, data: bytes) -> list[int]:
-        """Find the best path, minimizing token count and then IDs on score ties."""
+        """Find the best suffix path under the selected segmentation objective."""
         size = len(data)
         costs = [0.0] * (size + 1)
         counts = [0] * (size + 1)
         first_ids = [0] * size
         next_positions = [0] * size
 
+        minimum_tokens = self.minimum_tokens
         # Every path advances by at least a byte, so suffix optima are already known.
         for start in range(size - 1, -1, -1):
             best = (float("inf"), size + 1, 0)
@@ -48,11 +55,13 @@ class Unigram:
                 if match is None:
                     continue
                 token_id, cost = match
-                candidate = (cost + costs[end], 1 + counts[end], token_id)
+                score_cost, count = cost + costs[end], 1 + counts[end]
+                candidate = ((count, score_cost, -length) if minimum_tokens
+                             else (score_cost, count, token_id))
                 if candidate < best:
                     best = candidate
-                    next_positions[start] = end
-            costs[start], counts[start], first_ids[start] = best
+                    costs[start], counts[start] = score_cost, count
+                    first_ids[start], next_positions[start] = token_id, end
 
         ids = []
         position = 0
@@ -65,9 +74,13 @@ class Unigram:
         """Segment UTF-8 text without inserting document markers."""
         return [
             token_id
-            for span in pre_tokenize(text)
+            for span in pre_tokenize_with_policy(text, self.boundary_policy)
             for token_id in self._segment(span.encode("utf-8"))
         ]
+
+    def encode_with_boundary(self, prefix: str, suffix: str) -> list[int]:
+        """Encode each side of an explicit prompt cut independently."""
+        return self.encode(prefix) + self.encode(suffix)
 
     def decode(self, ids: Iterable[int]) -> str:
         """Reconstruct text before decoding UTF-8, since pieces may split a character."""
